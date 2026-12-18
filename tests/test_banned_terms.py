@@ -1,3 +1,7 @@
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -55,8 +59,8 @@ def test_docstring_is_flagged_because_openapi_publishes_it(tmp_path: Path) -> No
     assert [f.term for f in bt.scan(tmp_path)] == ["diagnosis"]
 
 
-def test_identifiers_and_comments_are_not_scanned(tmp_path: Path) -> None:
-    write(tmp_path, "app/ok.py", "normal = 1  # benign comment\ndef diagnose() -> None: ...\n")
+def test_comments_are_not_scanned(tmp_path: Path) -> None:
+    write(tmp_path, "app/ok.py", "x = 1  # benign comment about a normal day\n")
     assert bt.scan(tmp_path) == []
 
 
@@ -151,3 +155,138 @@ def test_missing_allowlist_means_no_exceptions(tmp_path: Path) -> None:
 def test_this_repository_is_clean(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(REPO_ROOT)
     assert bt.main() == 0
+
+
+# --- T0.1b: identifiers, API schema names, process exit code -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("source", "term"),
+    [
+        ("abnormal_flag = 1\n", "abnormal"),
+        ("isNormal = True\n", "normal"),
+        ("risk_score = 0\n", "risk score"),
+        ("class Diagnosis:\n    pass\n", "diagnosis"),
+        ("def get_benign() -> None: ...\n", "benign"),
+        ("async def diagnose_patient() -> None: ...\n", "diagnose"),
+        ("def f(interpretation: int) -> None: ...\n", "interpretation"),
+        ("def f(*, isNormal: int) -> None: ...\n", "normal"),
+        ("x = obj.risk_score\n", "risk score"),
+        ("f(abnormal_flag=1)\n", "abnormal"),
+        ("from m import Benign\n", "benign"),
+        ("import m as normal_m\n", "normal"),
+        ("try:\n    pass\nexcept ValueError as diagnosisError:\n    pass\n", "diagnosis"),
+    ],
+)
+def test_python_identifiers_are_flagged(tmp_path: Path, source: str, term: str) -> None:
+    write(tmp_path, "app/ids.py", source)
+    assert term in {f.term for f in bt.scan(tmp_path)}
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["normalize = 1\n", "isFormal = True\n", "class Diagnostics:\n    pass\n", "score = 1\n"],
+)
+def test_similar_but_clean_identifiers_pass(tmp_path: Path, source: str) -> None:
+    write(tmp_path, "app/ids.py", source)
+    assert bt.scan(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "terms"),
+    [
+        ("abnormal_flag", ["abnormal"]),
+        ("isNormal", ["normal"]),
+        ("risk_score", ["risk score"]),
+        ("riskScore", ["risk score"]),
+        ("RiskScore", ["risk score"]),
+        ("NORMAL_RANGE", ["normal"]),
+        ("HTTPNormal", ["normal"]),
+        ("normalize", []),
+        ("risk_and_score", []),
+    ],
+)
+def test_snake_and_camel_case_are_split_before_matching(text: str, terms: list[str]) -> None:
+    assert bt.find_terms(text) == terms
+
+
+def test_identifier_finding_reports_line_and_name(tmp_path: Path) -> None:
+    write(tmp_path, "app/ids.py", "x = 1\nabnormal_flag = 2\n")
+    assert [(f.line, f.term, f.snippet) for f in bt.scan(tmp_path)] == [
+        (2, "abnormal", "abnormal_flag")
+    ]
+
+
+def test_identifier_hit_can_be_allow_listed_with_a_reason(tmp_path: Path) -> None:
+    write(tmp_path, "app/ids.py", "from stats import NormalDist\n")
+    write(
+        tmp_path,
+        ALLOWLIST.as_posix(),
+        '[[allow]]\npath = "app/ids.py"\nterm = "normal"\n'
+        'reason = "Third-party class name, not our own API."\n',
+    )
+    assert bt.run(tmp_path, ALLOWLIST) == 0
+
+
+def test_openapi_schema_of_the_real_app_has_no_banned_terms() -> None:
+    from app.main import app
+
+    spec = json.dumps(app.openapi())
+    assert bt.find_terms(spec) == []
+
+
+def test_openapi_scan_catches_a_banned_field_name() -> None:
+    from fastapi import FastAPI
+    from pydantic import BaseModel
+
+    class Result(BaseModel):
+        abnormal_flag: bool
+
+    demo = FastAPI()
+
+    @demo.get("/r")
+    def read() -> Result:
+        return Result(abnormal_flag=False)
+
+    assert bt.find_terms(json.dumps(demo.openapi())) == ["abnormal"]
+
+
+def test_openapi_scan_catches_a_banned_term_in_a_description() -> None:
+    from fastapi import FastAPI
+
+    demo = FastAPI(description="Returns the risk score for a visit.")
+    assert bt.find_terms(json.dumps(demo.openapi())) == ["risk score"]
+
+
+def _run_script(cwd: Path) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+    return subprocess.run(
+        [sys.executable, "-m", "scripts.check_banned_terms"],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_script_exits_nonzero_and_names_the_file_for_a_banned_string(tmp_path: Path) -> None:
+    write(tmp_path, "app/_tmp.py", 'BAD = "Result: normal"\n')
+    result = _run_script(tmp_path)
+    assert result.returncode != 0
+    assert "app/_tmp.py:1" in result.stderr
+    assert "normal" in result.stderr
+
+
+def test_script_exits_nonzero_for_a_banned_identifier(tmp_path: Path) -> None:
+    write(tmp_path, "app/_tmp.py", "risk_score = 1\n")
+    result = _run_script(tmp_path)
+    assert result.returncode != 0
+    assert "risk score" in result.stderr
+
+
+def test_script_exits_zero_on_a_clean_tree(tmp_path: Path) -> None:
+    write(tmp_path, "app/ok.py", 'GREETING = "hello"\n')
+    result = _run_script(tmp_path)
+    assert result.returncode == 0
+    assert "ok" in result.stdout

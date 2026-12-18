@@ -1,10 +1,15 @@
 """Fail when a banned word appears in our own user-facing strings (NFR-01).
 
-Scope: string constants (docstrings included, because FastAPI publishes them in the
-OpenAPI schema) in Python files under PY_ROOTS, and every line of the text files under
-TEXT_ROOTS (templates, i18n catalogues, contract schemas). Identifiers and comments are not
-scanned. Lab-printed and user-typed text never lives in these paths; recorded lab
-responses that must contain such text need an allow-list entry with a written reason.
+Scope: in Python files under PY_ROOTS, string constants (docstrings included, because
+FastAPI publishes them in the OpenAPI schema) and identifiers: variable and attribute
+names, function, class and argument names, keyword names, import names and exception
+aliases. Identifiers are split on snake_case and camelCase before matching, so
+`abnormal_flag`, `isNormal` and `riskScore` are caught. Every line of the text files under
+TEXT_ROOTS (templates, i18n catalogues, contract schemas) is scanned too. Comments are not
+scanned. Not covered yet: pattern-match capture names, PEP 695 type parameters and
+`global`/`nonlocal` names. Lab-printed and user-typed text never lives in these paths;
+recorded lab responses that must contain such text need an allow-list entry with a
+written reason.
 
 The word list is fixed by AGENTS.md. Never edit it, or the allow-list, to pass a check.
 """
@@ -42,6 +47,9 @@ def _pattern(term: str) -> re.Pattern[str]:
 
 
 _PATTERNS: dict[str, re.Pattern[str]] = {term: _pattern(term) for term in BANNED_TERMS}
+_TERM_WORDS: dict[str, tuple[str, ...]] = {term: tuple(term.split()) for term in BANNED_TERMS}
+_CHUNK = re.compile(r"[A-Za-z0-9_]+")
+_WORD = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
 
 
 @dataclass(frozen=True)
@@ -63,23 +71,73 @@ class AllowlistError(ValueError):
     """The allow-list file is malformed or contains an unjustified entry."""
 
 
+def _has_word_run(words: list[str], target: tuple[str, ...]) -> bool:
+    size = len(target)
+    return any(tuple(words[i : i + size]) == target for i in range(len(words) - size + 1))
+
+
+def _split_hit(text: str, term: str) -> bool:
+    """True when term appears as whole words inside a snake_case or camelCase identifier."""
+    target = _TERM_WORDS[term]
+    for chunk in _CHUNK.findall(text):
+        words = [word.lower() for word in _WORD.findall(chunk)]
+        if _has_word_run(words, target):
+            return True
+    return False
+
+
 def find_terms(text: str) -> list[str]:
-    """Return the banned terms present in text, in word-list order."""
-    return [term for term, pattern in _PATTERNS.items() if pattern.search(text)]
+    """Return the banned terms present in text, in word-list order.
+
+    A term matches as whole words in prose, or as whole words inside a snake_case or
+    camelCase identifier. `normalize` and `abnormality` are not hits.
+    """
+    return [
+        term
+        for term, pattern in _PATTERNS.items()
+        if pattern.search(text) or _split_hit(text, term)
+    ]
 
 
 def _snippet(text: str) -> str:
     return " ".join(text.split())[:80]
 
 
+def _identifiers(node: ast.AST) -> list[str]:
+    """Names this node introduces or references, as written in the source."""
+    match node:
+        case ast.Name():
+            return [node.id]
+        case ast.Attribute():
+            return [node.attr]
+        case ast.arg():
+            return [node.arg]
+        case ast.keyword() if node.arg is not None:
+            return [node.arg]
+        case ast.ClassDef() | ast.FunctionDef() | ast.AsyncFunctionDef():
+            return [node.name]
+        case ast.alias():
+            return [node.name] + ([node.asname] if node.asname else [])
+        case ast.ExceptHandler() if node.name is not None:
+            return [node.name]
+        case _:
+            return []
+
+
 def _scan_python(path: Path, rel: str) -> list[Finding]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-    return [
-        Finding(rel, node.lineno, term, _snippet(node.value))
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-        for term in find_terms(node.value)
-    ]
+    findings: list[Finding] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            findings += [
+                Finding(rel, node.lineno, term, _snippet(node.value))
+                for term in find_terms(node.value)
+            ]
+        for name in _identifiers(node):
+            findings += [
+                Finding(rel, getattr(node, "lineno", 0), term, name) for term in find_terms(name)
+            ]
+    return findings
 
 
 def _scan_text(path: Path, rel: str) -> list[Finding]:

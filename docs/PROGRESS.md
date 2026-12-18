@@ -6,6 +6,9 @@ One task per commit, task ID first in the message.
 ## Done
 - T0.1 skeleton + CI + banned terms: uv project (Python 3.12), FastAPI `/healthz`, ruff, mypy strict, pytest with
   coverage gate, banned-terms check with a reasoned allow-list, `make check`, GitHub Actions (check + gitleaks).
+- T0.1b banned-terms rule 3 gap (uncommitted, for Shreekumar to commit): identifier AST pass over `app/` (names, attributes,
+  arguments, keywords, function and class names, import names, exception aliases) with snake_case and camelCase splitting;
+  OpenAPI schema scan test; process exit-code tests.
 
 ## Deferred / TODO
 - TODO(T0.1-web): Next.js web skeleton (`web/`, ESLint, Playwright) deferred from T0.1; banned-terms scope for `web/src`
@@ -29,3 +32,7 @@ One task per commit, task ID first in the message.
    Recorded lab responses in `contracts/` that hold lab-printed text will need allow-list entries with reasons.
 7. Coverage gate is 90% over `app` and `scripts` (AGENTS.md/NFR-19 name 90% for status rules and access checks; applied globally for now).
 8. Starlette 1.10's `TestClient` now wants `httpx2` (the `httpx` path is deprecated), so the dev dependency is `httpx2`.
+9. Identifier scan is strict: any identifier containing a listed word as a whole word is a hit, including third-party names
+   (for example a class called `NormalDist`). Those need an allow-list entry with a reason. Not yet covered by the AST pass:
+   pattern-match capture names, PEP 695 type parameters, `global`/`nonlocal` names.
+10. Prose matching also tolerates identifier-style text, so a string like `"is_normal"` is now a hit as well as `"is normal"`.
