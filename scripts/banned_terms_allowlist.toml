@@ -1,0 +1,9 @@
+# Allow-list for scripts/check_banned_terms.py.
+# Each entry needs: path (repo-relative), term (from the word list) and a written reason
+# of at least 20 characters. Entries that stop matching fail the check.
+# Never add an entry just to make a failing check pass.
+#
+# [[allow]]
+# path = "contracts/recorded/example.json"
+# term = "normal"
+# reason = "Recorded lab-printed text from a real report; not our own string."
