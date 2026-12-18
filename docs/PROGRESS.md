@@ -17,7 +17,18 @@ One task per commit, task ID first in the message.
 ## Deferred / TODO
 - TODO(T0.1-web): Next.js web skeleton (`web/`, ESLint, Playwright) deferred from T0.1; banned-terms scope for `web/src`
   and `web/messages` must be settled when it is added (Tailwind classes such as `font-normal` will need reasoned entries).
-- TODO(T0.1-compose): docker-compose + local Postgres 16 not in T0.1; needed before T1.1.
+- T1.1 group (a) done, uncommitted: docker-compose Postgres 16.16, `.env.example`, `scripts/db_bootstrap.py`, CI
+  `integration` job, Makefile targets (`db-up`, `db-down`, `db-bootstrap`, `test-integration`), `integration` marker.
+  Closes TODO(T0.1-compose).
+- T1.1 group (b) done, uncommitted: Alembic (`alembic.ini`, `alembic/env.py`, hand-written `0001_schema.py`, `make migrate`),
+  `app/db/models.py` (15 tables), `app/db/config.py`, `app/db/loaders.py::task_from_row`. `care_tasks` CHECKs mirror the Task
+  constructor; every row-to-Task load goes through the validating constructor (AST-scan test forbids `__new__`,
+  `__setattr__`, `__dict__`, `setattr`, `vars`, `model_construct` under `app/`). The Task constructor now also rejects values that
+  are not members of `TaskType`, `Status` or `CloseReason` (found by the agreement test; the CHECK was not loosened).
+  **The table list is an unconfirmed reconstruction (see questions 28-30): the PRD data model was not available.**
+- TODO(T1.1c): RLS policies (FORCE, NULLIF on `app.clinic_id`), grants (no DELETE; `audit_log` INSERT and SELECT only),
+  two-tenant, fail-closed and pooled-connection tests, "a table without RLS fails a test", and mutations. Nothing in (b)
+  enables RLS or grants anything to the app role, so the app role cannot read these tables yet.
 
 ## Open questions
 1. `docs/DECISIONS.md` supersedes `docs/BUILD-PLAN.md` wherever they differ (14 tables, `/v1/*` contract with
@@ -63,6 +74,37 @@ One task per commit, task ID first in the message.
     run) never causes a wrong rejection, and `status_before_close` holds the evaluated status. Confirmed by Shreekumar.
 20. (T0.2) The engine never decides dates for recurring or follow-up tasks: `recurrence` is an opaque non-empty string and
     effects carry no dates. The API (or a later task) owns those, with doctor confirmation.
+21. (T1.1 plan) The PRD's 13 table names are not in the repo. T1.1 waits for the PRD data-model section to reconcile the
+    table list (names, a possible call-attempt/outcome table, consent purpose names) before any code.
+22. (T1.2 design constraint) Do not build login-by-phone or secure-link lookup as `SECURITY DEFINER` functions owned by the
+    migration role. Under `FORCE ROW LEVEL SECURITY` with a NOBYPASSRLS owner, the function still runs under RLS, and with
+    no `app.clinic_id` set it returns zero rows. T1.2 needs a dedicated lookup role with a narrow policy (for example
+    lookup by phone or token hash only, returning only the clinic id and user id), tested as that role.
+23. (T1.1) DPDP erasure and consent-withdrawal deletion path: the app role has no DELETE grant, so a defined process and
+    role are needed later (who may erase, what is kept for audit, how `audit_log` is treated).
+24. (T1.1) `users.phone` uniqueness: global (login lookup before the clinic is known) or per clinic (a person working at two
+    clinics). Decide before T1.2.
+25. (T1.1a) `users.phone` is globally unique for T1.1 (Shreekumar's default); revisit if one person works at two clinics.
+26. (T1.1a) CI's Postgres service uses `POSTGRES_HOST_AUTH_METHOD=trust` so no password is stored in git; role passwords are
+    generated per run. Passwords are therefore not exercised in CI (they are locally, where scram is on). `CREATE ROLE ... PASSWORD`
+    sends the password in the statement text, so `log_statement=all` would log it: dev and CI only, production roles are
+    provisioned by the host.
+27. (T1.1a) Port 5432 was already in use on the development machine, so the local `.env` uses `POSTGRES_PORT=55432`.
+28. (T1.1b, UNCONFIRMED) The 15 tables are a reconstruction, not the PRD data model: clinics, clinic_settings, users, patients,
+    consents, test_orders, care_tasks, documents, report_matches, corrections, message_templates, messages, secure_links,
+    audit_log, plus `call_attempts` (the 15th, added at Shreekumar's direction). Names, columns and the enum values below
+    must be checked against the PRD: `clinic_settings.docintel_mode` off/shadow/live; user roles doctor/staff/clinic_admin;
+    consent channels sms/whatsapp/none and purposes reminders/results_notice/model_improvement; `next_step` values
+    no_action/repeat_test/review_visit/refer/call_patient; call outcomes reached/no_answer/wrong_number/call_back_later/declined;
+    document types pdf/jpeg/png with a 20 MiB cap; languages en/ta.
+29. (T1.1b, UNCONFIRMED) Product-side CHECKs that the Task constructor does not carry: an acknowledged task must record who,
+    when and the next step; a closed task must record who and when; an investigation must link an order and a review must
+    not; a shadow-mode or training-export clinic must have the signed model-improvement agreement; a confirmed report
+    match needs a patient, an order and a confirming user, and a reversal needs a non-blank reason; one confirmed match per
+    document; one active consent per patient, channel and purpose. Confirm each is wanted before relying on it.
+30. (T1.1b) Postgres CHECK passes when its expression is NULL, so every `care_tasks` CHECK carries explicit `IS NOT NULL`
+    guards. A new CHECK must do the same, and the agreement test (constructor versus database over about 2,900 rows) will
+    show a gap if it does not.
 
 ## T0.2 mutation spot-check (hand-made mutants, one at a time, scratch copy; first failing test shown)
 Re-run recipe: copy the repo, apply one text change to `app/domain/status_engine.py` or `clock.py`, run
@@ -133,3 +175,81 @@ docstring and enforced by the constructor tests; the tests that forced invalid f
 | clock: converts to UTC instead of IST | `clock: test_today_ist[now0-expected0]` |
 | clock: naive accepted (utcoffset clause) | `clock: test_naive_datetime_is_rejected` |
 | clock: non-datetime accepted | `clock: test_non_datetime_is_rejected` |
+
+## T1.1a mutation spot-check (`scripts/db_bootstrap.py`; first failing unit test and first failing integration test shown)
+13 mutants, 13 killed, 0 survived. Unit tests use a recording fake connection; integration tests run the real script
+against Postgres 16.
+
+| Mutation | Killed by |
+|---|---|
+| role NOBYPASSRLS -> BYPASSRLS | unit: test_db_bootstrap.py::test_roles_can_never_be_superusers_or_bypass_row_security; integration: test_bootstrap.py::test_roles_have_no_dangerous_attributes |
+| role NOSUPERUSER -> SUPERUSER | unit: test_db_bootstrap.py::test_roles_can_never_be_superusers_or_bypass_row_security; integration: test_bootstrap.py::test_roles_have_no_dangerous_attributes |
+| role NOCREATEROLE -> CREATEROLE | unit: test_db_bootstrap.py::test_roles_can_never_be_superusers_or_bypass_row_security; integration: test_bootstrap.py::test_roles_have_no_dangerous_attributes |
+| role NOCREATEDB -> CREATEDB | unit: test_db_bootstrap.py::test_roles_can_never_be_superusers_or_bypass_row_security; integration: test_bootstrap.py::test_roles_have_no_dangerous_attributes |
+| role NOREPLICATION -> REPLICATION | unit: test_db_bootstrap.py::test_roles_can_never_be_superusers_or_bypass_row_security; integration: test_bootstrap.py::test_roles_have_no_dangerous_attributes |
+| role LOGIN -> NOLOGIN | unit: test_db_bootstrap.py::test_roles_can_never_be_superusers_or_bypass_row_security; integration: test_bootstrap.py::test_roles_have_no_dangerous_attributes |
+| database not revoked from PUBLIC | unit: test_db_bootstrap.py::test_fresh_server_creates_roles_database_and_locks_down_the_schema; integration: test_bootstrap.py::test_other_roles_cannot_connect_to_the_database |
+| app not granted CONNECT | unit: test_db_bootstrap.py::test_fresh_server_creates_roles_database_and_locks_down_the_schema; integration: test_bootstrap.py::test_migration_role_can_create_tables_and_app_role_cannot |
+| database owner is not the migration role | unit: test_db_bootstrap.py::test_fresh_server_creates_roles_database_and_locks_down_the_schema; integration: test_bootstrap.py::test_migration_role_owns_the_database_and_schema |
+| schema not owned by migration role | unit: test_db_bootstrap.py::test_fresh_server_creates_roles_database_and_locks_down_the_schema; integration: test_bootstrap.py::test_migration_role_owns_the_database_and_schema |
+| schema not revoked from PUBLIC | unit: test_db_bootstrap.py::test_fresh_server_creates_roles_database_and_locks_down_the_schema; integration: test_bootstrap.py::test_migration_role_owns_the_database_and_schema |
+| app not granted schema USAGE | unit: test_db_bootstrap.py::test_fresh_server_creates_roles_database_and_locks_down_the_schema; integration: test_bootstrap.py::test_migration_role_can_create_tables_and_app_role_cannot |
+| existing roles not refreshed (always CREATE) | unit: test_db_bootstrap.py::test_running_again_alters_existing_roles_and_keeps_the_database; integration: test_bootstrap.py::test_running_twice_keeps_the_same_result |
+
+## T1.1b mutation spot-check (hand-made mutants of `alembic/versions/0001_schema.py`, one at a time, scratch copy; first failing integration test shown)
+36 mutants, 36 killed, 0 survived. Two mutants first survived and led to changes: the `close_fields` clause `status_before_close <> 'closed'` was redundant with
+`ck_care_tasks_before_close_valid` (removed from the model and migration), and no test accepted `next_step = 'refer'`
+(`test_every_allowed_next_step_is_accepted` added). The catalog-parity and `compare_metadata` tests were deselected while mutating, since a
+mutated migration is meant to differ from the models.
+
+| Mutation | Killed by |
+|---|---|
+| acknowledged state: only one direction | test_care_task_constraints.py::test_constructor_and_check_constraints_agree_on_every_case |
+| acknowledged state: uses plain status, not effective status | test_care_task_constraints.py::test_constructor_and_check_constraints_agree_on_every_case |
+| patient_informed no longer needs acknowledged | test_care_task_constraints.py::test_constructor_and_check_constraints_agree_on_every_case |
+| documents: report states need >= 1 -> >= 0 | test_care_task_constraints.py::test_constructor_and_check_constraints_agree_on_every_case |
+| documents: time states need = 0 -> >= 0 | test_care_task_constraints.py::test_constructor_and_check_constraints_agree_on_every_case |
+| close_fields: closed without a close_reason | test_care_task_constraints.py::test_constructor_and_check_constraints_agree_on_every_case |
+| type_fields: due_from <= due_to -> < | test_care_task_constraints.py::test_constructor_and_check_constraints_agree_on_every_case |
+| type_fields: investigation may recur | test_care_task_constraints.py::test_constructor_and_check_constraints_agree_on_every_case |
+| recurrence may be blank | test_care_task_constraints.py::test_constructor_and_check_constraints_agree_on_every_case |
+| before_close_valid: investigation lacks report_received | test_care_task_constraints.py::test_constructor_and_check_constraints_agree_on_every_case |
+| close_reason_valid: entered_in_error not allowed | test_care_task_constraints.py::test_constructor_and_check_constraints_agree_on_every_case |
+| type_status: review cannot be closed | test_care_task_constraints.py::test_constructor_and_check_constraints_agree_on_every_case |
+| type_status: investigation cannot await inform | test_care_task_constraints.py::test_constructor_and_check_constraints_agree_on_every_case |
+| care_tasks.patient FK not composite | test_care_task_constraints.py::test_a_task_cannot_reference_another_clinics_rows[change0] |
+| care_tasks.owner FK not composite | test_care_task_constraints.py::test_a_task_cannot_reference_another_clinics_rows[change1] |
+| care_tasks.order FK not composite | test_care_task_constraints.py::test_a_task_cannot_reference_another_clinics_rows[change2] |
+| messages.task FK not composite | test_schema.py::test_foreign_keys_between_tenant_tables_are_composite_on_clinic_id |
+| ack_record: next_step not tied to acknowledged | test_care_task_constraints.py::test_database_only_checks_reject_inconsistent_records[ck_care_tasks_ack_record-change3] |
+| informed_record: informed_at not tied | test_care_task_constraints.py::test_database_only_checks_reject_inconsistent_records[ck_care_tasks_informed_record-change5] |
+| closed_record: closed_by not required | test_care_task_constraints.py::test_closed_and_order_records_must_match_the_task[ck_care_tasks_closed_record-kwargs0-change0] |
+| order_link removed | test_care_task_constraints.py::test_database_only_checks_reject_inconsistent_records[ck_care_tasks_order_link-change6] |
+| next_step_valid: refer not allowed | test_care_task_constraints.py::test_every_allowed_next_step_is_accepted[refer] |
+| users.phone not unique | test_other_constraints.py::test_each_rule_rejects_what_it_should[users:uq_users_phone:7] |
+| one active consent per patient/channel/purpose dropped | test_other_constraints.py::test_each_rule_rejects_what_it_should[consents:ux_consents_active:20] |
+| one confirmed match per document dropped | test_other_constraints.py::test_each_rule_rejects_what_it_should[report_matches:ux_report_matches_confirmed:38] |
+| message idempotency key dropped | test_other_constraints.py::test_each_rule_rejects_what_it_should[messages:uq_messages_idempotency:49] |
+| secure link token not unique | test_other_constraints.py::test_each_rule_rejects_what_it_should[secure_links:uq_secure_links_token_hash:53] |
+| reversal does not need a reason | test_other_constraints.py::test_each_rule_rejects_what_it_should[report_matches:ck_report_matches_status_fields:35] |
+| model_improvement may name a channel | test_other_constraints.py::test_each_rule_rejects_what_it_should[consents:ck_consents_channel_for_purpose:15] |
+| shadow without signed agreement allowed | test_other_constraints.py::test_each_rule_rejects_what_it_should[clinic_settings:ck_clinic_settings_agreement_needed:2] |
+| document size cap raised | test_other_constraints.py::test_each_rule_rejects_what_it_should[documents:ck_documents_size:27] |
+| patient needs no age or dob | test_other_constraints.py::test_each_rule_rejects_what_it_should[patients:ck_patients_age_known:11] |
+| order dates unchecked | test_other_constraints.py::test_each_rule_rejects_what_it_should[test_orders:ck_test_orders_dates:23] |
+| secure link expiry unchecked | test_other_constraints.py::test_each_rule_rejects_what_it_should[secure_links:ck_secure_links_expiry:51] |
+| downgrade forgets a table | test_schema.py::test_upgrade_downgrade_upgrade_works |
+| downgrade skipped entirely | test_schema.py::test_upgrade_downgrade_upgrade_works |
+
+### T1.1b mutants of the new Task constructor enum checks (`app/domain/status_engine.py::_check_enums`, unit tests)
+6 mutants: 5 killed, 1 equivalent. Two first survived (a plain but valid string such as `"due"` equals the enum member, so later
+checks accepted it); `INVALID_TASKS` gained two plain-string cases, which both now fail on the mutants.
+
+| Mutation | Result |
+|---|---|
+| `type` enum check removed | killed: test_status_engine.py invalid-task cases ("task type is not a TaskType") |
+| `status` enum check removed | killed: "status is a plain string, even a valid one" |
+| `status_before_close` enum check removed | killed: "status_before_close is a plain string, even a valid one" |
+| `close_reason` enum check removed | killed: "close_reason is not a CloseReason" |
+| `status_before_close = None` rejected | killed: every open task fails to build |
+| `_check_enums` run after `_check_documents_count` | equivalent: both raise `InvalidTaskError`; only which message wins differs |

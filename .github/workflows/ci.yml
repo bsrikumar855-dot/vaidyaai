@@ -19,6 +19,42 @@ jobs:
       - name: Lint, types, tests, banned terms
         run: make check
 
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16.16
+        env:
+          # Throwaway service container on the runner's own network: trust authentication means
+          # no password is stored in git. The role passwords below are generated per run.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Generate throwaway role passwords
+        run: |
+          for name in DB_MIGRATOR_PASSWORD DB_APP_PASSWORD; do
+            value=$(openssl rand -hex 16)
+            echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
+      - name: Create roles and database
+        run: make db-bootstrap
+      - name: Integration tests
+        run: make test-integration
+
   gitleaks:
     runs-on: ubuntu-latest
     steps:
