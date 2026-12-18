@@ -14,7 +14,6 @@ One task per commit, task ID first in the message.
 - TODO(T0.1-web): Next.js web skeleton (`web/`, ESLint, Playwright) deferred from T0.1; banned-terms scope for `web/src`
   and `web/messages` must be settled when it is added (Tailwind classes such as `font-normal` will need reasoned entries).
 - TODO(T0.1-compose): docker-compose + local Postgres 16 not in T0.1; needed before T1.1.
-- TODO(T0.1-ci): CI has never run on GitHub (repo not pushed yet); first run may need fixes.
 
 ## Open questions
 1. `docs/DECISIONS.md` supersedes `docs/BUILD-PLAN.md` wherever they differ (14 tables, `/v1/*` contract with
@@ -36,3 +35,6 @@ One task per commit, task ID first in the message.
    (for example a class called `NormalDist`). Those need an allow-list entry with a reason. Not yet covered by the AST pass:
    pattern-match capture names, PEP 695 type parameters, `global`/`nonlocal` names.
 10. Prose matching also tolerates identifier-style text, so a string like `"is_normal"` is now a hit as well as `"is normal"`.
+11. CI first run (push of T0.1 + T0.1b): `check` job green. `gitleaks` job failed only because the first push's range
+    started at the parent of the root commit (`d505b19^`, which does not exist); gitleaks reported no leaks. Known first-push
+    quirk, no workflow change made. Later pushes use a valid range; confirm the next run is green.
