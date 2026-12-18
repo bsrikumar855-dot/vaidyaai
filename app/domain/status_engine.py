@@ -106,6 +106,7 @@ class Task:
     close_reason: CloseReason | None = None
 
     def __post_init__(self) -> None:
+        self._check_enums()
         self._check_documents_count()
         if self.type is TaskType.REVIEW:
             self._check_review_fields()
@@ -113,6 +114,19 @@ class Task:
             self._check_investigation_fields()
         self._check_closure()
         self._check_progress()
+
+    def _check_enums(self) -> None:
+        # Plain strings are not accepted: loaders convert stored text to the enums first.
+        if not isinstance(self.type, TaskType):
+            raise InvalidTaskError("type must be a TaskType")
+        if not isinstance(self.status, Status):
+            raise InvalidTaskError("status must be a Status")
+        before = self.status_before_close
+        if before is not None and not isinstance(before, Status):
+            raise InvalidTaskError("status_before_close must be a Status or None")
+        reason = self.close_reason
+        if reason is not None and not isinstance(reason, CloseReason):
+            raise InvalidTaskError("close_reason must be a CloseReason or None")
 
     def _check_documents_count(self) -> None:
         count = self.confirmed_documents

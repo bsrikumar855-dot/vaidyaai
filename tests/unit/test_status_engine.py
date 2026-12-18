@@ -322,6 +322,51 @@ INVALID_TASKS: list[tuple[str, dict[str, Any]]] = [
         ),
     ),
     (
+        "task type is not a TaskType",
+        _kw(type="bogus", status=S.SCHEDULED, expected_by=EXPECTED_BY),
+    ),
+    (
+        "status is not a Status",
+        _kw(type=TaskType.REVIEW, status="bogus", due_from=R_FROM, due_to=R_TO),
+    ),
+    (
+        "status is a plain string, even a valid one",
+        _kw(type=TaskType.REVIEW, status="due", due_from=R_FROM, due_to=R_TO),
+    ),
+    (
+        "status_before_close is a plain string, even a valid one",
+        _kw(
+            type=TaskType.REVIEW,
+            status=S.CLOSED,
+            due_from=R_FROM,
+            due_to=R_TO,
+            close_reason=CloseReason.DECLINED,
+            status_before_close="due",
+        ),
+    ),
+    (
+        "status_before_close is not a Status",
+        _kw(
+            type=TaskType.REVIEW,
+            status=S.CLOSED,
+            due_from=R_FROM,
+            due_to=R_TO,
+            close_reason=CloseReason.DECLINED,
+            status_before_close="bogus",
+        ),
+    ),
+    (
+        "close_reason is not a CloseReason",
+        _kw(
+            type=TaskType.REVIEW,
+            status=S.CLOSED,
+            due_from=R_FROM,
+            due_to=R_TO,
+            close_reason="bogus",
+            status_before_close=S.DUE,
+        ),
+    ),
+    (
         "open task with status_before_close",
         _kw(
             type=TaskType.REVIEW,
