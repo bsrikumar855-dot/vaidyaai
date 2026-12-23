@@ -10,13 +10,13 @@ from uuid import UUID
 
 import psycopg
 import pytest
-from app.db.tenant import set_clinic
 from psycopg import errors
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.db.loaders import task_from_row
 from app.db.models import CareTask
+from app.db.tenant import set_clinic
 from app.domain.status_engine import (
     CloseReason,
     InvalidTaskError,
