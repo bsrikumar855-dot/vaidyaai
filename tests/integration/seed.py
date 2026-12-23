@@ -5,13 +5,17 @@ from __future__ import annotations
 import json
 from datetime import date
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
 
+from tests.integration.tenancy import clinic_scope
 
-def _one(conn: psycopg.Connection, query: str, params: dict[str, Any]) -> UUID:
-    row = conn.execute(query, params).fetchone()
+
+def _one(conn: psycopg.Connection, query: str, params: dict[str, Any], as_clinic: UUID) -> UUID:
+    """Run an INSERT ... RETURNING id as ``as_clinic``: row-level security applies to every role."""
+    with clinic_scope(conn, as_clinic):
+        row = conn.execute(query, params).fetchone()
     assert row is not None
     value = row[0]
     assert isinstance(value, UUID)
@@ -19,7 +23,13 @@ def _one(conn: psycopg.Connection, query: str, params: dict[str, Any]) -> UUID:
 
 
 def clinic(conn: psycopg.Connection, name: str) -> UUID:
-    return _one(conn, "INSERT INTO clinics (name) VALUES (%(name)s) RETURNING id", {"name": name})
+    clinic_id = uuid4()  # chosen here because the clinics policy compares id with the clinic set
+    return _one(
+        conn,
+        "INSERT INTO clinics (id, name) VALUES (%(id)s, %(name)s) RETURNING id",
+        {"id": clinic_id, "name": name},
+        clinic_id,
+    )
 
 
 def user(conn: psycopg.Connection, clinic_id: UUID, phone: str, role: str = "doctor") -> UUID:
@@ -28,6 +38,7 @@ def user(conn: psycopg.Connection, clinic_id: UUID, phone: str, role: str = "doc
         "INSERT INTO users (clinic_id, full_name, role, phone)"
         " VALUES (%(c)s, 'Test User', %(role)s, %(phone)s) RETURNING id",
         {"c": clinic_id, "role": role, "phone": phone},
+        clinic_id,
     )
 
 
@@ -37,6 +48,7 @@ def patient(conn: psycopg.Connection, clinic_id: UUID, name: str = "Test Patient
         "INSERT INTO patients (clinic_id, full_name, sex, age_years)"
         " VALUES (%(c)s, %(name)s, 'female', 40) RETURNING id",
         {"c": clinic_id, "name": name},
+        clinic_id,
     )
 
 
@@ -54,4 +66,5 @@ def order(conn: psycopg.Connection, clinic_id: UUID, patient_id: UUID, user_id: 
             "on": date(2026, 3, 1),
             "by": date(2026, 3, 15),
         },
+        clinic_id,
     )

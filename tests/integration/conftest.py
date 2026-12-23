@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import os
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
@@ -10,6 +11,7 @@ from psycopg import sql
 
 from scripts.db_bootstrap import Settings, SettingsError, bootstrap, load_settings
 from tests.integration.alembic_helpers import upgrade
+from tests.integration.tenant_factories import populate
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -48,7 +50,18 @@ def superuser(server_settings: Settings) -> Iterator[psycopg.Connection]:
 # ---------------------------------------------------------------- schema databases (group b)
 
 SCHEMA_ROLES = {"migrator_role": "vaidyaai_b_migrator", "app_role": "vaidyaai_b_app"}
-SCHEMA_DATABASES = ("vaidyaai_b_main", "vaidyaai_b_roundtrip", "vaidyaai_b_models")
+SCHEMA_DATABASES = (
+    "vaidyaai_b_main",
+    "vaidyaai_b_roundtrip",
+    "vaidyaai_b_models",
+    "vaidyaai_b_downgrade",
+    "vaidyaai_b_norole",
+    "vaidyaai_b_oddrole",
+    "vaidyaai_b_cli",
+    "vaidyaai_b_defaults",
+)
+# A role name that breaks naive SQL: quotes, a semicolon, a space and upper case.
+ODD_ROLE = 'Odd "Role"; x'
 
 
 def _drop_everything(admin: psycopg.Connection) -> None:
@@ -56,7 +69,7 @@ def _drop_everything(admin: psycopg.Connection) -> None:
         admin.execute(
             sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(database))
         )
-    for role in SCHEMA_ROLES.values():
+    for role in (*SCHEMA_ROLES.values(), ODD_ROLE):
         admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
 
 
@@ -86,3 +99,38 @@ def schema_db(server_settings: Settings, schema_admin: psycopg.Connection) -> Se
     settings = make_database(server_settings, "vaidyaai_b_main")
     upgrade(settings, "head")
     return settings
+
+
+# ---------------------------------------------------------------- tenant isolation (group c)
+
+
+def connect_app(settings: Settings) -> psycopg.Connection:
+    """A connection as the application role (no ownership, no BYPASSRLS)."""
+    return connect_as(settings, settings.app_role, settings.app_password, settings.db_name)
+
+
+def connect_migrator(settings: Settings) -> psycopg.Connection:
+    """A connection as the migration role, which owns every table (FORCE applies to it)."""
+    return connect_as(
+        settings, settings.migrator_role, settings.migrator_password, settings.db_name
+    )
+
+
+@dataclass(frozen=True)
+class TwoTenants:
+    """Two clinics with one row in every table each."""
+
+    settings: Settings
+    clinic_a: UUID
+    clinic_b: UUID
+    made_a: dict[str, UUID]
+    made_b: dict[str, UUID]
+
+
+@pytest.fixture(scope="session")
+def two_tenants(schema_db: Settings) -> TwoTenants:
+    clinic_a, clinic_b = uuid4(), uuid4()
+    with connect_migrator(schema_db) as admin:
+        made_a = populate(admin, clinic_a)
+        made_b = populate(admin, clinic_b)
+    return TwoTenants(schema_db, clinic_a, clinic_b, made_a, made_b)

@@ -26,9 +26,22 @@ One task per commit, task ID first in the message.
   `__setattr__`, `__dict__`, `setattr`, `vars`, `model_construct` under `app/`). The Task constructor now also rejects values that
   are not members of `TaskType`, `Status` or `CloseReason` (found by the agreement test; the CHECK was not loosened).
   **The table list is an unconfirmed reconstruction (see questions 28-30): the PRD data model was not available.**
-- TODO(T1.1c): RLS policies (FORCE, NULLIF on `app.clinic_id`), grants (no DELETE; `audit_log` INSERT and SELECT only),
-  two-tenant, fail-closed and pooled-connection tests, "a table without RLS fails a test", and mutations. Nothing in (b)
-  enables RLS or grants anything to the app role, so the app role cannot read these tables yet.
+- CI: run 50281123502 (commits `6bcc3cf` and `715716a`) passed `check`, `integration` and `gitleaks`; this was the first run
+  of the `integration` job.
+- T1.1 group (c) done, uncommitted: `alembic/versions/0002_rls_and_grants.py` (ENABLE and FORCE row-level security and one
+  `tenant_isolation` policy per table, `FOR ALL`, no `TO` clause, USING and WITH CHECK
+  `clinic_id = NULLIF(current_setting('app.clinic_id', true), '')::uuid`, `id` for clinics; least-privilege grants, no DELETE
+  anywhere), `app/db/tenant.py::set_clinic` (UUID-validated, transaction-local `set_config(..., true)`), isolation, catalog,
+  fail-closed, audit, column-grant and pooled-connection tests. Closes `TODO(T1.1c)`. Notes:
+  - The application role is named by `DB_APP_ROLE`, which has no default; the migration stops if it is unset or blank.
+  - `consents`: UPDATE only on `withdrawn_at`, `withdrawn_by`. `clinic_settings`: UPDATE only on `matching_paused`, `updated_at`;
+    `docintel_mode`, `training_export_enabled` and `model_improvement_agreement_signed` are changed by operations through
+    the migration role until there is an admin flow. `audit_log`: SELECT and INSERT only. `clinics`: SELECT only.
+  - FORCE applies the policy to the migration role too, so test seeding sets the clinic first (`seed.py`, `tenancy.py`).
+  - `set_clinic` does not check for an open transaction: SQLAlchemy opens one on the first statement, so such a check
+    rejects the first call on a fresh connection. An AUTOCOMMIT connection loses the setting at once and so fails closed.
+  - `make migrate` failed with `No module named 'app'` (the `alembic` script does not put the project root on `sys.path`;
+    pytest hid it). Fixed with `prepend_sys_path` in `alembic.ini`; a test now runs the real `alembic` script.
 
 ## Open questions
 1. `docs/DECISIONS.md` supersedes `docs/BUILD-PLAN.md` wherever they differ (14 tables, `/v1/*` contract with
@@ -105,6 +118,14 @@ One task per commit, task ID first in the message.
 30. (T1.1b) Postgres CHECK passes when its expression is NULL, so every `care_tasks` CHECK carries explicit `IS NOT NULL`
     guards. A new CHECK must do the same, and the agreement test (constructor versus database over about 2,900 rows) will
     show a gap if it does not.
+31. (T1.1c) Can a `test_orders` row be edited or cancelled? The application role currently has SELECT and INSERT only.
+32. (T1.1c) The migration role can still change `audit_log` rows in its own clinic (FORCE applies the clinic policy, not a ban
+    on UPDATE). Rule 6 only binds the application role; a trigger or a separate owner for `audit_log` is for later.
+33. (T1.1c) UNIQUE checks run without row-level security: inserting a user whose phone is already used in another clinic is
+    refused with a unique-violation error, which tells the caller that phone exists somewhere. This follows from the
+    global `users.phone` decision (question 25); revisit with it, and keep the message out of API responses.
+34. (T1.1c) Compliance switches are changeable only by the migration role. An admin flow needs a defined, audited path
+    (a narrow role or a reviewed endpoint), not a wider grant to the application role.
 
 ## T0.2 mutation spot-check (hand-made mutants, one at a time, scratch copy; first failing test shown)
 Re-run recipe: copy the repo, apply one text change to `app/domain/status_engine.py` or `clock.py`, run
@@ -253,3 +274,58 @@ checks accepted it); `INVALID_TASKS` gained two plain-string cases, which both n
 | `close_reason` enum check removed | killed: "close_reason is not a CloseReason" |
 | `status_before_close = None` rejected | killed: every open task fails to build |
 | `_check_enums` run after `_check_documents_count` | equivalent: both raise `InvalidTaskError`; only which message wins differs |
+
+## T1.1c mutation spot-check (hand-made mutants of `0002_rls_and_grants.py` and `app/db/tenant.py`, one at a time, scratch copy)
+37 mutants, 37 killed by the full suite (`make check` plus `make test-integration`), 0 survived. The third column shows
+whether the behavioural tests alone (`test_rls_isolation.py`, `test_rls_failsafe.py`, `test_tenant.py`) kill it: 28 of 37 do.
+The rest are caught by the catalog, grant-matrix and migration tests, or are not behaviour at all (spelling, the
+quoting of the role name, downgrade).
+
+A first run found a real gap: `WITH CHECK (true)` survived the behavioural tests, because the insert test used
+`INSERT ... RETURNING`, and RETURNING makes Postgres check the new row against the SELECT side of the policy, which refused
+the row first and hid the missing WITH CHECK. The factories can now insert without RETURNING, and a new test tries to move
+a clinic's own row to another clinic with UPDATE (which only WITH CHECK stops). Both `WITH CHECK (true)` mutants are now
+killed by the behavioural tests.
+
+`WITH CHECK omitted` is behaviourally equivalent (Postgres reuses USING for a `FOR ALL` policy); the catalog test kills it
+because it requires the exact policy text.
+
+| Mutation | Killed by (full suite, first failing test) | Killed by behavioural tests alone? |
+|---|---|---|
+| FORCE dropped on every table | test_rls_catalog.py::test_every_table_has_forced_row_level_security_and_the_tenant_policy | yes: test_rls_isolation.py::test_a_clinic_sees_its_own_row_and_not_the_neighbours[migrator-clinics |
+| FORCE dropped on patients only | test_rls_catalog.py::test_every_table_has_forced_row_level_security_and_the_tenant_policy | yes: test_rls_isolation.py::test_a_clinic_sees_its_own_row_and_not_the_neighbours[migrator-patient |
+| ENABLE dropped on every table | test_rls_catalog.py::test_every_table_has_forced_row_level_security_and_the_tenant_policy | yes: test_rls_isolation.py::test_a_clinic_sees_its_own_row_and_not_the_neighbours[app-clinics] |
+| WITH CHECK (true) on every table | test_rls_catalog.py::test_every_table_has_forced_row_level_security_and_the_tenant_policy | yes: test_rls_isolation.py::test_b_cannot_insert_a_row_for_a[app-users] |
+| WITH CHECK (true) on care_tasks only | test_rls_catalog.py::test_every_table_has_forced_row_level_security_and_the_tenant_policy | yes: test_rls_isolation.py::test_b_cannot_insert_a_row_for_a[app-care_tasks] |
+| WITH CHECK omitted (Postgres reuses USING: same behaviour, spelling differs) | test_rls_catalog.py::test_every_table_has_forced_row_level_security_and_the_tenant_policy | no (killed only by the catalog and migration tests) |
+| NULLIF removed from the policy | test_rls_catalog.py::test_every_table_has_forced_row_level_security_and_the_tenant_policy | yes: test_rls_failsafe.py::test_an_empty_setting_left_by_an_earlier_transaction_means_no_rows[cli |
+| current_setting missing_ok false | test_rls_catalog.py::test_every_table_has_forced_row_level_security_and_the_tenant_policy | yes: test_rls_failsafe.py::test_no_clinic_set_means_no_rows[clinics-app] |
+| policy lets everything through (OR true) | test_rls_catalog.py::test_every_table_has_forced_row_level_security_and_the_tenant_policy | yes: test_rls_isolation.py::test_a_clinic_sees_its_own_row_and_not_the_neighbours[app-clinics] |
+| policy is FOR SELECT only | an error while building the migration | yes: an error while building the migration |
+| policy limited to the application role (migrator unprotected) | test_care_task_constraints.py::test_an_invalid_row_makes_the_loader_raise | yes: an error while building the migration |
+| policy for documents not created | test_migration_0002.py::test_downgrading_removes_the_policies_and_every_grant | yes: an error while building the migration |
+| policy for audit_log not created | test_migration_0002.py::test_downgrading_removes_the_policies_and_every_grant | yes: an error while building the migration |
+| grant DELETE on audit_log | test_migration_0002.py::test_default_privileges_cannot_leave_extra_access_behind | yes: test_rls_isolation.py::test_b_cannot_delete_a_row[app-audit_log] |
+| grant UPDATE on audit_log | test_migration_0002.py::test_default_privileges_cannot_leave_extra_access_behind | yes: test_rls_isolation.py::test_b_cannot_update_a_row[app-audit_log] |
+| grant TRUNCATE on audit_log | test_migration_0002.py::test_default_privileges_cannot_leave_extra_access_behind | yes: test_rls_failsafe.py::test_the_application_role_cannot_change_or_remove_audit_rows[TRUNCATE |
+| widen: UPDATE on test_orders | test_migration_0002.py::test_default_privileges_cannot_leave_extra_access_behind | yes: test_rls_isolation.py::test_b_cannot_update_a_row[app-test_orders] |
+| widen: DELETE on care_tasks | test_migration_0002.py::test_default_privileges_cannot_leave_extra_access_behind | yes: test_rls_isolation.py::test_b_cannot_delete_a_row[app-care_tasks] |
+| widen: UPDATE on clinics | test_migration_0002.py::test_default_privileges_cannot_leave_extra_access_behind | yes: test_rls_isolation.py::test_b_cannot_update_a_row[app-clinics] |
+| widen: INSERT on clinics | test_migration_0002.py::test_default_privileges_cannot_leave_extra_access_behind | yes: test_rls_isolation.py::test_b_cannot_insert_a_row_for_a[app-clinics] |
+| widen: SELECT on alembic_version | test_migration_0002.py::test_default_privileges_cannot_leave_extra_access_behind | no (killed only by the catalog and migration tests) |
+| grant SELECT to PUBLIC on patients | test_migration_0002.py::test_downgrading_removes_the_policies_and_every_grant | no (killed only by the catalog and migration tests) |
+| consents: UPDATE on notice_version too | test_rls_catalog.py::test_update_is_granted_on_exactly_the_expected_columns[consents] | yes: test_rls_failsafe.py::test_no_other_consent_column_can_be_changed[notice_version] |
+| consents: whole-table UPDATE | test_migration_0002.py::test_default_privileges_cannot_leave_extra_access_behind | yes: test_rls_isolation.py::test_a_clinic_cannot_move_its_own_row_to_another_clinic[app-consents] |
+| clinic_settings: UPDATE on docintel_mode (shadow switch) | test_rls_catalog.py::test_update_is_granted_on_exactly_the_expected_columns[clinic_settings | yes: test_rls_failsafe.py::test_compliance_switches_cannot_be_changed_by_the_application_role[doc |
+| clinic_settings: UPDATE on training_export_enabled | test_rls_catalog.py::test_update_is_granted_on_exactly_the_expected_columns[clinic_settings | yes: test_rls_failsafe.py::test_compliance_switches_cannot_be_changed_by_the_application_role[tra |
+| clinic_settings: UPDATE on model_improvement_agreement_signed | test_rls_catalog.py::test_update_is_granted_on_exactly_the_expected_columns[clinic_settings | yes: test_rls_failsafe.py::test_compliance_switches_cannot_be_changed_by_the_application_role[mod |
+| clinic_settings: whole-table UPDATE | test_migration_0002.py::test_default_privileges_cannot_leave_extra_access_behind | yes: test_rls_isolation.py::test_a_clinic_cannot_move_its_own_row_to_another_clinic[app-clinic_set |
+| REVOKE from PUBLIC skipped | test_migration_0002.py::test_default_privileges_cannot_leave_extra_access_behind | no (killed only by the catalog and migration tests) |
+| REVOKE from the application role skipped | test_migration_0002.py::test_default_privileges_cannot_leave_extra_access_behind | no (killed only by the catalog and migration tests) |
+| DB_APP_ROLE gets a default | test_migration_0002.py::test_the_migration_fails_loudly_when_the_application_role_is_not_named | no (killed only by the catalog and migration tests) |
+| DB_APP_ROLE not quoted | test_migration_0002.py::test_the_role_name_is_quoted_as_an_identifier | no (killed only by the catalog and migration tests) |
+| downgrade removes no policies | test_migration_0002.py::test_downgrading_removes_the_policies_and_every_grant | no (killed only by the catalog and migration tests) |
+| downgrade keeps the grants | test_migration_0002.py::test_downgrading_removes_the_policies_and_every_grant | no (killed only by the catalog and migration tests) |
+| tenant.set_clinic sets the clinic for the whole session (false) | test_rls_failsafe.py::test_a_pooled_connection_does_not_carry_a_clinic_into_the_next_transac | yes: test_rls_failsafe.py::test_a_pooled_connection_does_not_carry_a_clinic_into_the_next_transac |
+| tenant.set_clinic skips validation | test_tenant.py::test_accepts_a_uuid_or_its_canonical_text_and_passes_lowercase_text | yes: test_tenant.py::test_accepts_a_uuid_or_its_canonical_text_and_passes_lowercase_text |
+| tenant.set_clinic accepts non-canonical forms | test_tenant.py::test_rejects_anything_that_is_not_a_canonical_uuid[0b6f0c0e5a434a4e8f1 | yes: test_tenant.py::test_rejects_anything_that_is_not_a_canonical_uuid[0b6f0c0e5a434a4e8f1 |

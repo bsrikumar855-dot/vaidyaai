@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from unittest import mock
 
 from alembic.config import Config
 from sqlalchemy import URL, Engine, create_engine
@@ -45,9 +47,12 @@ def config(settings: Settings) -> Config:
     return cfg
 
 
-def upgrade(settings: Settings, revision: str) -> None:
-    command.upgrade(config(settings), revision)
+def upgrade(settings: Settings, revision: str, *, app_role: str | None = None) -> None:
+    """Migrate as the migration role. Revision 0002 grants to the role named in DB_APP_ROLE."""
+    with mock.patch.dict(os.environ, {"DB_APP_ROLE": app_role or settings.app_role}):
+        command.upgrade(config(settings), revision)
 
 
-def downgrade(settings: Settings, revision: str) -> None:
-    command.downgrade(config(settings), revision)
+def downgrade(settings: Settings, revision: str, *, app_role: str | None = None) -> None:
+    with mock.patch.dict(os.environ, {"DB_APP_ROLE": app_role or settings.app_role}):
+        command.downgrade(config(settings), revision)

@@ -10,6 +10,7 @@ from uuid import UUID
 
 import psycopg
 import pytest
+from app.db.tenant import set_clinic
 from psycopg import errors
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
@@ -26,6 +27,7 @@ from app.domain.status_engine import (
 from scripts.db_bootstrap import Settings
 from tests.integration import seed
 from tests.integration.alembic_helpers import migrator_engine
+from tests.integration.tenancy import use_clinic
 from tests.unit.test_status_engine import INVALID_TASKS, MATRIX
 
 if TYPE_CHECKING:
@@ -71,9 +73,10 @@ def ids(schema_db: Settings) -> Ids:
 
 
 @pytest.fixture
-def conn(schema_db: Settings) -> Iterator[psycopg.Connection]:
-    """A migrator connection whose work is always rolled back."""
+def conn(schema_db: Settings, ids: Ids) -> Iterator[psycopg.Connection]:
+    """A migrator connection working as clinic A, whose work is always rolled back."""
     with psycopg.connect(schema_db.conninfo(schema_db.db_name)) as connection:
+        use_clinic(connection, ids.clinic_a)
         yield connection
         connection.rollback()
 
@@ -429,6 +432,7 @@ def test_an_invalid_row_makes_the_loader_raise(schema_db: Settings, ids: Ids) ->
     }
     row = row_for(kwargs, ids)
     with psycopg.connect(schema_db.conninfo(schema_db.db_name)) as plain:
+        use_clinic(plain, ids.clinic_a)
         with pytest.raises(errors.CheckViolation):
             plain.execute(INSERT, row)
         plain.rollback()
@@ -436,6 +440,7 @@ def test_an_invalid_row_makes_the_loader_raise(schema_db: Settings, ids: Ids) ->
     engine = migrator_engine(schema_db)
     with engine.connect() as connection:
         transaction = connection.begin()
+        set_clinic(connection, ids.clinic_a)
         checks = connection.execute(
             text(
                 "SELECT conname FROM pg_constraint"
@@ -467,6 +472,7 @@ def test_a_task_cannot_reference_another_clinics_rows(
 ) -> None:
     """Clinic A's task pointing at clinic B's patient, user or order is rejected by the key."""
     other_order = seed.order(conn, ids.clinic_b, ids.patient_b, ids.user_b)
+    use_clinic(conn, ids.clinic_a)  # seeding clinic B's order switched the clinic; switch back
     replacements = {
         "patient_b": ids.patient_b,
         "user_b": ids.user_b,

@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
@@ -15,6 +15,7 @@ from psycopg.types.json import Jsonb
 
 from scripts.db_bootstrap import Settings
 from tests.integration import seed
+from tests.integration.tenancy import clinic_scope, use_clinic
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -43,6 +44,8 @@ def insert(conn: psycopg.Connection, table: str, row: dict[str, Any]) -> None:
     query = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
         sql.Identifier(table), columns, values
     )
+    # Row-level security applies to the migration role too: work as the clinic the row belongs to.
+    use_clinic(conn, row["id"] if table == "clinics" else row["clinic_id"])
     conn.execute(query, row)
 
 
@@ -54,22 +57,24 @@ def world(schema_db: Settings) -> World:
         seed.user(conn, seed.clinic(conn, "Neighbour Clinic"), "+919100000002")
         patient = seed.patient(conn, clinic)
         order = seed.order(conn, clinic, patient, user)
-        document = conn.execute(
-            "INSERT INTO documents (clinic_id, uploaded_by, storage_key, sha256, content_type,"
-            " size_bytes) VALUES (%s, %s, 'k', %s, 'application/pdf', 10) RETURNING id",
-            [clinic, user, SHA_A],
-        ).fetchone()
-        task = conn.execute(
-            "INSERT INTO care_tasks (clinic_id, patient_id, owner_user_id, type, status, due_from,"
-            " due_to) VALUES (%s, %s, %s, 'review', 'scheduled', '2026-03-10', '2026-03-20')"
-            " RETURNING id",
-            [clinic, patient, user],
-        ).fetchone()
-        template = conn.execute(
-            "INSERT INTO message_templates (clinic_id, name, channel, language, body)"
-            " VALUES (%s, 'reminder', 'sms', 'en', 'text') RETURNING id",
-            [clinic],
-        ).fetchone()
+        with clinic_scope(conn, clinic):
+            document = conn.execute(
+                "INSERT INTO documents (clinic_id, uploaded_by, storage_key, sha256, content_type,"
+                " size_bytes) VALUES (%s, %s, 'k', %s, 'application/pdf', 10) RETURNING id",
+                [clinic, user, SHA_A],
+            ).fetchone()
+            task = conn.execute(
+                "INSERT INTO care_tasks (clinic_id, patient_id, owner_user_id, type, status,"
+                " due_from, due_to)"
+                " VALUES (%s, %s, %s, 'review', 'scheduled', '2026-03-10', '2026-03-20')"
+                " RETURNING id",
+                [clinic, patient, user],
+            ).fetchone()
+            template = conn.execute(
+                "INSERT INTO message_templates (clinic_id, name, channel, language, body)"
+                " VALUES (%s, 'reminder', 'sms', 'en', 'text') RETURNING id",
+                [clinic],
+            ).fetchone()
     assert document is not None
     assert task is not None
     assert template is not None
@@ -86,7 +91,7 @@ def conn(schema_db: Settings) -> Iterator[psycopg.Connection]:
 def valid_rows(w: World) -> dict[str, dict[str, Any]]:
     c = w.clinic
     return {
-        "clinics": {"name": "Another Clinic"},
+        "clinics": {"id": uuid4(), "name": "Another Clinic"},
         "clinic_settings": {"clinic_id": c},
         "users": {"clinic_id": c, "full_name": "Staff", "role": "staff", "phone": "+919100000099"},
         "patients": {"clinic_id": c, "full_name": "Pat", "sex": "male", "age_years": 30},
